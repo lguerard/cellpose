@@ -489,11 +489,33 @@ def cluster(func):
             "Either cluster or cluster_kwargs must be defined"
         )
         if not "cluster" in kwargs:
+            # Allow auto-tuning to run before cluster construction if requested.
+            ck = kwargs.get("cluster_kwargs", {})
+            try:
+                if isinstance(ck, dict) and ck.pop("auto_tune", False):
+                    # gather information from function kwargs if available
+                    input_zarr = kwargs.get("input_zarr", None)
+                    model_kwargs = kwargs.get("model_kwargs", {}) or {}
+                    eval_kwargs = kwargs.get("eval_kwargs", {}) or {}
+                    if input_zarr is not None and hasattr(input_zarr, "shape"):
+                        tuned = _auto_tune_blocksize_and_cluster(
+                            input_zarr.shape,
+                            do_3D=bool(eval_kwargs.get("do_3D", False)),
+                            gpu=bool(model_kwargs.get("gpu", False)),
+                        )
+                        # set defaults only if not explicitly given
+                        kwargs.setdefault("blocksize", tuple(tuned.get("blocksize")))
+                        for k, v in tuned.get("cluster_kwargs", {}).items():
+                            ck.setdefault(k, v)
+            except Exception:
+                # if auto-tune fails, continue with provided cluster_kwargs
+                pass
+
             cluster_constructor = myLocalCluster
-            F = lambda x: x in kwargs["cluster_kwargs"]
+            F = lambda x: x in ck
             if F("ncpus") and F("min_workers") and F("max_workers"):
                 cluster_constructor = janeliaLSFCluster
-            with cluster_constructor(**kwargs["cluster_kwargs"]) as cluster:
+            with cluster_constructor(**ck) as cluster:
                 kwargs["cluster"] = cluster
                 return func(*args, **kwargs)
         return func(*args, **kwargs)
