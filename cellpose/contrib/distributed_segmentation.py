@@ -3,8 +3,11 @@ import datetime
 import functools
 import getpass
 import glob
+import math
 import os
 import pathlib
+import shutil
+import subprocess
 import tempfile
 
 import cellpose.io
@@ -22,9 +25,6 @@ import scipy
 import tifffile
 import yaml
 import zarr
-import math
-import shutil
-import subprocess
 
 # zarr compatibility helper 🔧
 
@@ -75,7 +75,10 @@ def _auto_tune_blocksize_and_cluster(
                     total_ram_gb = max(1, int(int(parts[1]) / 1024 / 1024))
                     break
     except Exception:
-        total_ram_gb = max(1, int((os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")) / (1024 ** 3)))
+        total_ram_gb = max(
+            1,
+            int((os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")) / (1024**3)),
+        )
 
     # GPU detection and memory (GB)
     n_gpus = 0
@@ -83,11 +86,13 @@ def _auto_tune_blocksize_and_cluster(
     if gpu:
         try:
             if shutil.which("nvidia-smi"):
-                out = subprocess.check_output([
-                    "nvidia-smi",
-                    "--query-gpu=memory.total",
-                    "--format=csv,noheader,nounits",
-                ])
+                out = subprocess.check_output(
+                    [
+                        "nvidia-smi",
+                        "--query-gpu=memory.total",
+                        "--format=csv,noheader,nounits",
+                    ]
+                )
                 lines = out.decode("utf8").strip().splitlines()
                 gmems = [int(x.strip()) for x in lines if x.strip()]
                 n_gpus = len(gmems)
@@ -95,25 +100,39 @@ def _auto_tune_blocksize_and_cluster(
         except Exception:
             n_gpus = 0
 
-    # Determine workers/threads
+    # Determine workers/threads with conservative caps to avoid OOM/killed workers
+    # Start with a baseline: one worker per GPU if GPUs present, else up to n_cpus//2
     if gpu and n_gpus > 0:
-        # assign one worker per GPU by default
         n_workers = n_gpus
-        threads_per_worker = max(1, min(8, n_cpus // max(1, n_workers)))
     else:
-        # CPU-only: favor multiple workers but leave threads small
-        n_workers = max(1, min(8, n_cpus // 2))
-        threads_per_worker = 1
+        n_workers = max(1, min(4, n_cpus // 2))
 
-    # memory per worker (GB)
+    # Cap workers by available RAM: require at least 4GB per worker
+    try:
+        max_workers_by_ram = max(1, int((0.85 * total_ram_gb) / 4))
+    except Exception:
+        max_workers_by_ram = n_workers
+    n_workers = max(1, min(n_workers, max_workers_by_ram, n_cpus))
+
+    # threads per worker: distribute CPUs but keep low to avoid oversubscription
+    threads_per_worker = max(1, min(4, n_cpus // max(1, n_workers)))
+
+    # memory per worker (GB) - use most of remaining RAM but leave headroom
     mem_per_worker_gb = max(1, int((0.75 * total_ram_gb) / max(1, n_workers)))
     # if GPU present, ensure CPU memory doesn't exceed GPU memory too aggressively
     if gpu and gpu_mem_gb:
         mem_per_worker_gb = min(mem_per_worker_gb, max(1, int(0.9 * gpu_mem_gb)))
 
+    # If calculated memory would allocate more than available, reduce workers
+    total_requested = mem_per_worker_gb * n_workers
+    if total_requested > int(0.9 * total_ram_gb):
+        # scale down workers to fit memory
+        n_workers = max(1, int((0.9 * total_ram_gb) / max(1, mem_per_worker_gb)))
+        threads_per_worker = max(1, min(4, n_cpus // max(1, n_workers)))
+
     # conservative bytes per voxel estimate (float32 interim + uint32 output)
     bytes_per_voxel = 8
-    voxels_per_worker = (mem_per_worker_gb * (1024 ** 3)) / bytes_per_voxel
+    voxels_per_worker = (mem_per_worker_gb * (1024**3)) / bytes_per_voxel
     voxels_per_worker = max(1, int(voxels_per_worker * 0.5))  # safety factor
 
     # choose blocksize based on dimensionality
@@ -125,7 +144,9 @@ def _auto_tune_blocksize_and_cluster(
         blocksize = (z_dim, side, side)
     else:
         # 2D or treat XY only
-        side = int(max(min_block_dim, min(max_block_dim, int(math.sqrt(voxels_per_worker)))))
+        side = int(
+            max(min_block_dim, min(max_block_dim, int(math.sqrt(voxels_per_worker))))
+        )
         # if shape has 3 dims but do_3D False, assume (C,Y,X) or (Y,X)
         if dims == 3:
             blocksize = (side, side)
@@ -902,7 +923,11 @@ def distributed_eval(
     if isinstance(cluster_kwargs, dict):
         auto_request = bool(cluster_kwargs.pop("auto_tune", False))
 
-    if blocksize is None or auto_request or (isinstance(cluster_kwargs, dict) and not cluster_kwargs.get("n_workers")):
+    if (
+        blocksize is None
+        or auto_request
+        or (isinstance(cluster_kwargs, dict) and not cluster_kwargs.get("n_workers"))
+    ):
         try:
             tuned = _auto_tune_blocksize_and_cluster(
                 input_zarr.shape,
@@ -910,11 +935,17 @@ def distributed_eval(
                 gpu=bool(model_kwargs.get("gpu", False)),
             )
             if blocksize is None or auto_request:
-                blocksize = tuple(tuned["blocksize"]) if tuned.get("blocksize") is not None else blocksize
+                blocksize = (
+                    tuple(tuned["blocksize"])
+                    if tuned.get("blocksize") is not None
+                    else blocksize
+                )
             # only set cluster defaults if user hasn't set them
             for k, v in tuned["cluster_kwargs"].items():
                 cluster_kwargs.setdefault(k, v)
-            print(f"Auto-tuned: blocksize={blocksize} cluster_kwargs={ {k:cluster_kwargs[k] for k in ['n_workers','threads_per_worker','memory_limit'] if k in cluster_kwargs} }")
+            print(
+                f"Auto-tuned: blocksize={blocksize} cluster_kwargs={ {k: cluster_kwargs[k] for k in ['n_workers', 'threads_per_worker', 'memory_limit'] if k in cluster_kwargs} }"
+            )
         except Exception:
             # on failure, fall back to provided blocksize
             pass
