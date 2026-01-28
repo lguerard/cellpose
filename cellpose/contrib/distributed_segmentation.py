@@ -22,6 +22,9 @@ import scipy
 import tifffile
 import yaml
 import zarr
+import math
+import shutil
+import subprocess
 
 # zarr compatibility helper 🔧
 
@@ -43,6 +46,110 @@ def _make_directory_store(path):
             # last resort, return the path string (zarr.open may accept this)
             return path
     return StoreCls(path)
+
+
+def _auto_tune_blocksize_and_cluster(
+    shape, do_3D=False, gpu=False, min_block_dim=64, max_block_dim=1024
+):
+    """Auto-tune blocksize and dask cluster kwargs based on system resources.
+
+    This uses simple, conservative heuristics:
+    - Detect CPU count and total system RAM from /proc/meminfo.
+    - If a GPU is requested, probe `nvidia-smi` for GPU count and memory.
+    - Recommend `n_workers`, `threads_per_worker`, and `memory_limit`.
+    - Recommend a blocksize that should fit in a worker's memory.
+
+    Returns a dict: {'blocksize': tuple, 'cluster_kwargs': dict}
+    """
+    # CPUs
+    n_cpus = os.cpu_count() or 1
+
+    # Total RAM (GB) via /proc/meminfo as a robust cross-distro approach
+    total_ram_gb = 4
+    try:
+        with open("/proc/meminfo", "r") as fh:
+            for line in fh:
+                if line.startswith("MemTotal"):
+                    parts = line.split()
+                    # value is in kB
+                    total_ram_gb = max(1, int(int(parts[1]) / 1024 / 1024))
+                    break
+    except Exception:
+        total_ram_gb = max(1, int((os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")) / (1024 ** 3)))
+
+    # GPU detection and memory (GB)
+    n_gpus = 0
+    gpu_mem_gb = 0
+    if gpu:
+        try:
+            if shutil.which("nvidia-smi"):
+                out = subprocess.check_output([
+                    "nvidia-smi",
+                    "--query-gpu=memory.total",
+                    "--format=csv,noheader,nounits",
+                ])
+                lines = out.decode("utf8").strip().splitlines()
+                gmems = [int(x.strip()) for x in lines if x.strip()]
+                n_gpus = len(gmems)
+                gpu_mem_gb = max(1, int(min(gmems) / 1024)) if gmems else 0
+        except Exception:
+            n_gpus = 0
+
+    # Determine workers/threads
+    if gpu and n_gpus > 0:
+        # assign one worker per GPU by default
+        n_workers = n_gpus
+        threads_per_worker = max(1, min(8, n_cpus // max(1, n_workers)))
+    else:
+        # CPU-only: favor multiple workers but leave threads small
+        n_workers = max(1, min(8, n_cpus // 2))
+        threads_per_worker = 1
+
+    # memory per worker (GB)
+    mem_per_worker_gb = max(1, int((0.75 * total_ram_gb) / max(1, n_workers)))
+    # if GPU present, ensure CPU memory doesn't exceed GPU memory too aggressively
+    if gpu and gpu_mem_gb:
+        mem_per_worker_gb = min(mem_per_worker_gb, max(1, int(0.9 * gpu_mem_gb)))
+
+    # conservative bytes per voxel estimate (float32 interim + uint32 output)
+    bytes_per_voxel = 8
+    voxels_per_worker = (mem_per_worker_gb * (1024 ** 3)) / bytes_per_voxel
+    voxels_per_worker = max(1, int(voxels_per_worker * 0.5))  # safety factor
+
+    # choose blocksize based on dimensionality
+    dims = len(shape)
+    if do_3D and dims >= 3:
+        z_dim = int(min(shape[0], max(8, int(voxels_per_worker ** (1.0 / 3.0)))))
+        rem = voxels_per_worker / max(1, z_dim)
+        side = int(max(min_block_dim, min(max_block_dim, int(math.sqrt(rem)))))
+        blocksize = (z_dim, side, side)
+    else:
+        # 2D or treat XY only
+        side = int(max(min_block_dim, min(max_block_dim, int(math.sqrt(voxels_per_worker)))))
+        # if shape has 3 dims but do_3D False, assume (C,Y,X) or (Y,X)
+        if dims == 3:
+            blocksize = (side, side)
+        elif dims == 2:
+            blocksize = (side, side)
+        else:
+            # fallback: take last two dimensions
+            blocksize = tuple([side] * (dims if dims <= 3 else 3))
+
+    # make block dims divisible by 16 for better memory alignment
+    def _align(v, a=16):
+        return max(a, (v // a) * a)
+
+    blocksize = tuple(min(s, shape[i]) for i, s in enumerate(blocksize))
+    blocksize = tuple(_align(int(s)) for s in blocksize)
+
+    cluster_kwargs = {
+        "ncpus": max(1, int(n_cpus // max(1, n_workers))),
+        "n_workers": int(n_workers),
+        "threads_per_worker": int(threads_per_worker),
+        "memory_limit": f"{mem_per_worker_gb}GB",
+    }
+
+    return {"blocksize": blocksize, "cluster_kwargs": cluster_kwargs}
 
 
 import dask_jobqueue
@@ -766,6 +873,30 @@ def distributed_eval(
     if "diameter" not in eval_kwargs.keys():
         eval_kwargs["diameter"] = 30
     overlap = eval_kwargs["diameter"] * 2
+    # Auto-tune blocksize and cluster kwargs when blocksize is None or
+    # when cluster_kwargs explicitly requests auto-tuning via
+    # cluster_kwargs.pop('auto_tune', False).
+    auto_request = False
+    if isinstance(cluster_kwargs, dict):
+        auto_request = bool(cluster_kwargs.pop("auto_tune", False))
+
+    if blocksize is None or auto_request or (isinstance(cluster_kwargs, dict) and not cluster_kwargs.get("n_workers")):
+        try:
+            tuned = _auto_tune_blocksize_and_cluster(
+                input_zarr.shape,
+                do_3D=eval_kwargs.get("do_3D", False),
+                gpu=bool(model_kwargs.get("gpu", False)),
+            )
+            if blocksize is None or auto_request:
+                blocksize = tuple(tuned["blocksize"]) if tuned.get("blocksize") is not None else blocksize
+            # only set cluster defaults if user hasn't set them
+            for k, v in tuned["cluster_kwargs"].items():
+                cluster_kwargs.setdefault(k, v)
+            print(f"Auto-tuned: blocksize={blocksize} cluster_kwargs={ {k:cluster_kwargs[k] for k in ['n_workers','threads_per_worker','memory_limit'] if k in cluster_kwargs} }")
+        except Exception:
+            # on failure, fall back to provided blocksize
+            pass
+
     block_indices, block_crops = get_block_crops(
         input_zarr.shape,
         blocksize,
